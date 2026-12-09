@@ -5,6 +5,7 @@ import Database from './database';
 import { z } from 'zod';
 import { Accounts } from './accounts';
 import { Store } from './store';
+import { previewTransfer, applyTransfer } from './payroll-transfer';
 import { previewImport } from './importer';
 import { employeeHtml,employeeExcel } from './employee-export';
 import { validDate } from '../domain/dates';
@@ -27,7 +28,7 @@ let dbPath=path.join(dataDir,'payroll.sqlite');
 let activeRequests=0;
 let accountService:{storeRef:Store;accounts:Accounts}|null=null;
 async function autoBackup(tag:string){const dir=path.join(dataDir,'backups');mkdirSync(dir,{recursive:true});const file=path.join(dir,`${tag}-${new Date().toISOString().replace(/[:.]/g,'-')}.sqlite`);await store.backup(file);return file;}
-function validatedExport(payload:unknown):ExportOptions {const opts=z.object({periodId:z.string(),entryIds:z.array(z.string()).min(1),template:z.enum(['slip','compact','register','monthly']),paper:z.enum(['A4','A5']),hideZeros:z.boolean(),monochrome:z.boolean(),explanations:z.boolean(),registerColumns:z.array(z.string()).optional(),slipFields:z.array(z.string()).optional(),reportSections:z.array(z.enum(['overview','quality','centers','payment','components','daily','employees'])).optional(),reportColumns:z.array(z.enum(['code','name','employerCompany','job','department','costCenter','paymentMethod','basic','gross','deductions','net','checked','paid'])).optional(),asOf:z.string().optional(),view:z.enum(['monthly','accrued']).optional()}).parse(payload);if(opts.template==='compact'&&opts.paper!=='A4')throw new Error('القسيمتان تتطلبان ورق A4');if(opts.template==='monthly'&&opts.view==='accrued')throw new Error('التقرير الشهري يعرض تسوية الشهر كاملة');if(opts.template==='monthly'&&opts.reportSections&&!opts.reportSections.length)throw new Error('اختر قسمًا واحدًا على الأقل للتقرير');if(opts.template==='monthly'&&opts.reportSections?.includes('employees')&&opts.reportColumns&&!opts.reportColumns.length)throw new Error('اختر حقلًا واحدًا على الأقل لتفاصيل الموظفين');return opts as ExportOptions;}
+function validatedExport(payload:unknown):ExportOptions {const opts=z.object({periodId:z.string(),entryIds:z.array(z.string()).min(1),template:z.enum(['slip','compact','register','monthly']),paper:z.enum(['A4','A5']),hideZeros:z.boolean(),monochrome:z.boolean(),explanations:z.boolean(),registerColumns:z.array(z.string()).optional(),slipFields:z.array(z.string()).optional(),reportSections:z.array(z.enum(['overview','quality','centers','centers_gross','centers_deductions','payment','components','earnings_detail','earnings_by_center','daily','employees'])).optional(),reportColumns:z.array(z.enum(['code','name','employerCompany','job','department','costCenter','paymentMethod','basic','gross','deductions','net','checked','paid'])).optional(),asOf:z.string().optional(),view:z.enum(['monthly','accrued']).optional()}).parse(payload);if(opts.template==='compact'&&opts.paper!=='A4')throw new Error('القسيمتان تتطلبان ورق A4');if(opts.template==='monthly'&&opts.view==='accrued')throw new Error('التقرير الشهري يعرض تسوية الشهر كاملة');if(opts.template==='monthly'&&opts.reportSections&&!opts.reportSections.length)throw new Error('اختر قسمًا واحدًا على الأقل للتقرير');if(opts.template==='monthly'&&opts.reportSections?.includes('employees')&&opts.reportColumns&&!opts.reportColumns.length)throw new Error('اختر حقلًا واحدًا على الأقل لتفاصيل الموظفين');return opts as ExportOptions;}
 function restricted(w:BrowserWindow){w.webContents.setWindowOpenHandler(()=>({action:'deny'}));w.webContents.on('will-navigate',e=>e.preventDefault());}
 function exportPeriod(opts:ExportOptions){const p=store.period(opts.periodId,opts.asOf);if(opts.view==='accrued'){p.view='accrued';p.entries=p.entries.map(e=>({...e,result:e.accrued||null,error:e.accruedError,inputs:e.effectiveInputs||e.inputs}));}return p;}
 async function printWindow(opts:ExportOptions){
@@ -51,12 +52,15 @@ async function handle(method:string,payload:any):Promise<any>{
   if(method.startsWith('admin.')||['settings.save','backup.restore','period.approve','period.delete'].includes(method)){accounts.requireAdmin(accountId);}
   store.actor=current.username;
   switch(method){
+    case 'payroll.transfer.preview':return previewTransfer(store,payload);
+    case 'payroll.transfer.apply':return applyTransfer(store,payload);
     case 'account.password':return accounts.changePassword(current.id,payload);
     case 'admin.accounts':return accounts.list(current.id);
     case 'admin.account.save':return accounts.save(current.id,payload);
     case 'admin.reset.preview':return store.resetPreview(payload?.month);
     case 'admin.reset':{accounts.verify(current.id,payload.password);const request=z.object({month:z.string().optional(),revision:z.number().int(),confirmation:z.string()}).parse(payload);const before=store.resetPreview(request.month);if(before.revision!==request.revision||before.confirmation!==request.confirmation)throw Error('تغيرت البيانات أو عبارة التأكيد غير صحيحة؛ أعد المعاينة');maintenance=true;try{const backup=await autoBackup(request.month?'before-reset-'+request.month:'before-reset-all');const result=store.resetData(request,current.username,backup);preview=null;return result;}finally{maintenance=false;}}
     case 'state':{const state=store.state();return {...state,audit:accounts.filterAudit(current.id,state.audit)};}
+    case 'admin.employeeOptions':return store.manageEmployeeOption(payload);
     case 'employee.save':return store.saveEmployee(payload);
     case 'employee.delete':return store.removeEmployee(payload);
     case 'period.create':return store.createPeriod(payload);

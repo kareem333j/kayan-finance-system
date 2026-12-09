@@ -1,3 +1,4 @@
+import type {EmployeeOptions} from './employee-options';
 import type { Inputs, Calculation } from '../domain/payroll';
 export type DailyKind='absence'|'doubleAbsence'|'delay'|'deduction'|'incentive'|'living'|'transport'|'other'|'advance'|'assignment';
 export type DailyRecord={id:string;requestId:string;employeeId:string;date:string;kind:DailyKind;quantity:string;note:string;version:number;voided:boolean;createdAt:string};
@@ -46,12 +47,14 @@ export type FormulaSettings = {
   revision?:number; monthlyAccrual?:'onDate'|'prorated';
 };
 export type Settings = {
+  employeeOptions?: EmployeeOptions;
   company: string;
   penaltiesEnabled: boolean;
   roundingAccepted: boolean;
   formulas: FormulaSettings;
 };
 export type State = {
+  employeeOptions?: EmployeeOptions;
   employees: Employee[];
   periods: Omit<Period, 'entries'>[];
   settings: Settings;
@@ -72,7 +75,7 @@ export type RegisterColumn = 'code' | 'name' | 'job' | 'costCenter' | 'paymentMe
   'advance' | 'absence' | 'doubleAbsence' | 'delay' | 'fellowship' | 'penalties' | 'timePenalty' |
   'gross' | 'deductions' | 'net' | 'signature' | string;
 
-export type MonthlyReportSection = 'overview' | 'quality' | 'centers' | 'payment' | 'components' | 'daily' | 'employees';
+export type MonthlyReportSection = 'overview' | 'quality' | 'centers' | 'centers_gross' | 'centers_deductions' | 'payment' | 'components' | 'earnings_detail' | 'earnings_by_center' | 'daily' | 'employees';
 export type MonthlyReportColumn = 'code' | 'name' | 'employerCompany' | 'job' | 'department' | 'costCenter' |
   'paymentMethod' | 'basic' | 'gross' | 'deductions' | 'net' | 'checked' | 'paid';
 

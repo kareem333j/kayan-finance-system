@@ -1,3 +1,4 @@
+import {optionFields,type EmployeeOptions} from '../shared/employee-options';
 import Database, {type DatabaseAdapter} from './database';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -66,11 +67,45 @@ export class Store {
   setSettings(value:unknown) {
     const formulaSchema = z.object({ livingDayRate:z.number().min(0).max(10000), fellowshipRate:z.number().min(0).max(1), fellowshipMin:z.number().min(0).max(10000), daysInMonth:z.number().int().min(1).max(31), workingHours:z.number().min(1).max(24), delayByHours:z.boolean(), customFields:z.array(z.object({id:z.string().regex(/^[A-Za-z_][A-Za-z_0-9]*$/).max(50),name:z.string().trim().min(1).max(80),type:z.enum(['earning','deduction']),formula:z.string().max(500),mode:z.enum(['formula','fixed','manual']).optional(),value:z.string().optional()})).max(30),expressions:z.record(z.string(),z.string().max(500)).optional(),constants:z.record(z.string(),z.string()).optional(),revision:z.number().optional(),monthlyAccrual:z.enum(['onDate','prorated']).optional() }).partial();
     const s=z.object({company:z.string().trim().min(1).max(160),penaltiesEnabled:z.boolean(),roundingAccepted:z.boolean(),formulas:formulaSchema.optional()}).parse(value);
-    const previous=this.settings();const merged = { ...s, formulas:{...previous.formulas,...(s.formulas||{}),delayByHours:false,revision:(previous.formulas.revision||1)+1} };
+    const previous=this.settings();const merged = { ...previous, ...s, formulas:{...previous.formulas,...(s.formulas||{}),delayByHours:false,revision:(previous.formulas.revision||1)+1} };
     for(const basic of ['0','3000','6000','10000'])calculate({...emptyInputs(basic),assignmentMode:'days',assignmentDays:'3',livingDays:'20',absenceDays:'1',delayQuantity:'2'},merged.formulas,true);
     this.db.transaction(()=>{this.db.prepare('UPDATE settings SET value=? WHERE key=?').run(JSON.stringify(merged),'company');this.db.prepare('INSERT INTO policy_history(created_at,data) VALUES (?,?)').run(new Date().toISOString(),JSON.stringify(merged));this.db.prepare("UPDATE entries SET checked=0,version=version+1 WHERE period_id IN(SELECT id FROM periods WHERE status='draft')").run(); this.audit('تحديث إعدادات الشركة',{before:previous,after:merged});})();return merged as Settings;
   }
   employees(includeDeleted=false):Employee[] {return (this.db.prepare('SELECT data FROM employees ORDER BY name_key').all() as any[]).map(r=>parse<Employee>(r.data)).filter(e=>includeDeleted||!e.deletedAt);}
+  employeeOptions():EmployeeOptions {
+    const saved=this.settings().employeeOptions;
+    const employees=this.employees(true);
+    return Object.fromEntries(optionFields.map(field=>[field,[...new Set([...(saved?.[field]||[]),...employees.map(e=>e[field]||'')].filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'))])) as EmployeeOptions;
+  }
+  manageEmployeeOption(value:unknown) {
+    const v=z.object({field:z.enum(optionFields),action:z.enum(['add','rename','delete']),name:z.string().min(1).max(1000),newName:z.string().trim().min(1).max(1000).optional(),merge:z.boolean().default(false)}).parse(value);
+    return this.db.transaction(()=>{
+      const options=this.employeeOptions(), names=options[v.field];
+      const target=v.action==='delete'?'':v.action==='add'?v.name.trim():v.newName;
+      if(target===undefined||(v.action!=='delete'&&!target))throw Error('اكتب الاسم الجديد');
+      if(v.action!=='add'&&!names.includes(v.name))throw Error('الاسم لم يعد موجودًا؛ حدّث القائمة');
+      if(v.action==='add'&&names.includes(target))throw Error('الاسم موجود بالفعل');
+      if(v.action==='rename'&&target!==v.name&&names.includes(target)&&!v.merge)return {mergeRequired:true};
+      let affected=0;
+      if(v.action!=='add'){
+        for(const old of this.employees(true).filter(e=>e[v.field]===v.name)){
+          const next={...old,[v.field]:target,version:old.version+1};
+          this.db.prepare('UPDATE employees SET data=?,version=? WHERE id=?').run(JSON.stringify(next),next.version,next.id);
+          this.audit('تعديل تصنيف الموظف',{id:next.id,before:old,after:next});affected++;
+        }
+        // Correct only classification labels, including historical reports; payroll values stay intact.
+        for(const row of this.db.prepare('SELECT id,snapshot FROM entries').all() as any[]){
+          const snapshot=parse<Employee>(row.snapshot);
+          if(snapshot[v.field]===v.name)this.db.prepare('UPDATE entries SET snapshot=?,version=version+1 WHERE id=?').run(JSON.stringify({...snapshot,[v.field]:target}),row.id);
+        }
+      }
+      options[v.field]=[...new Set([...names.filter(n=>v.action==='add'||n!==v.name),...(target?[target]:[])])];
+      const settings={...this.settings(),employeeOptions:options};
+      this.db.prepare('UPDATE settings SET value=? WHERE key=?').run(JSON.stringify(settings),'company');
+      this.audit('إدارة تصنيفات الموظفين',{...v,target,affected});
+      return {mergeRequired:false,affected,options:this.employeeOptions()};
+    })();
+  }
   saveEmployee(value:unknown):Employee {
     const data=empSchema.parse(value); if(data.basic!=='') data.basic=numeric(data.basic,'الراتب الأساسي');
     if(data.endDate && data.startDate && data.endDate<data.startDate) throw new Error('تاريخ الانتهاء يسبق بدء العمل');
@@ -116,7 +151,7 @@ export class Store {
   removeEmployee(id:unknown) {const key=z.string().parse(id);return this.db.transaction(()=>{const row=this.db.prepare('SELECT data FROM employees WHERE id=?').get(key) as any;if(!row)throw Error('الموظف غير موجود');const old=parse<Employee>(row.data);if(old.deletedAt)return true;const next={...old,active:false,deletedAt:new Date().toISOString(),version:old.version+1};this.db.prepare('UPDATE employees SET data=?,version=? WHERE id=?').run(JSON.stringify(next),next.version,key);this.audit('حذف موظف من قوائم العمل مع حفظ التاريخ',{id:key,before:old,after:next});return true;})();}
   resetPreview(month?:string){if(month&&!/^20\d{2}-(0[1-9]|1[0-2])$/.test(month))throw Error('اختر شهرًا صحيحًا');const count=(sql:string,...args:any[])=>Number(this.db.prepare(sql).pluck().get(...args));return {month:month||null,periods:count('SELECT COUNT(*) FROM periods'+(month?' WHERE month=?':''),...(month?[month]:[])),entries:count('SELECT COUNT(*) FROM entries'+(month?' WHERE period_id IN(SELECT id FROM periods WHERE month=?)':''),...(month?[month]:[])),daily:count('SELECT COUNT(*) FROM daily_records'+(month?' WHERE substr(date,1,7)=?':''),...(month?[month]:[])),employees:this.employees().length,revision:count('SELECT COALESCE(MAX(id),0) FROM audit'),confirmation:month?`RESET ${month}`:'RESET ALL'};}
   resetData(value:unknown,actor:string,backupPath:string){const v=z.object({month:z.string().optional(),revision:z.number().int(),confirmation:z.string()}).parse(value);return this.db.transaction(()=>{const current=this.resetPreview(v.month);if(current.revision!==v.revision)throw Error('تغيرت البيانات؛ افتح معاينة إعادة الضبط مجددًا');if(v.confirmation!==current.confirmation)throw Error('عبارة التأكيد غير مطابقة');if(!backupPath)throw Error('يلزم إنشاء نسخة احتياطية أولًا');if(v.month){const p=this.db.prepare('SELECT id FROM periods WHERE month=?').get(v.month) as any;this.db.prepare('DELETE FROM daily_records WHERE substr(date,1,7)=?').run(v.month);if(p){this.db.prepare('DELETE FROM input_history WHERE entry_id IN(SELECT id FROM entries WHERE period_id=?)').run(p.id);const rows=this.db.prepare('SELECT id,inputs FROM entries WHERE period_id=?').all(p.id) as any[];for(const r of rows){const inputs=emptyInputs();this.db.prepare('UPDATE entries SET inputs=?,result=NULL,checked=0,paid=0,version=version+1 WHERE id=?').run(JSON.stringify(inputs),r.id);}this.db.prepare("UPDATE periods SET status='draft',approved_at=NULL,policy=NULL WHERE id=?").run(p.id);}}else{this.db.exec('DELETE FROM input_history; DELETE FROM daily_records; DELETE FROM entries; DELETE FROM periods; DELETE FROM imports; DELETE FROM policy_history; DELETE FROM audit;');for(const e of this.employees(true).filter(e=>e.deletedAt))this.db.prepare('DELETE FROM employees WHERE id=?').run(e.id);this.db.prepare('UPDATE settings SET value=? WHERE key=?').run(JSON.stringify({company:'كيان',penaltiesEnabled:false,roundingAccepted:false,formulas:defaultFormulas}),'company');}this.audit(v.month?'إعادة ضبط رواتب شهر':'إعادة ضبط النظام مع إبقاء الموظفين',{actor,scope:v.month||'all',before:current,backupPath});return {backupPath,...this.resetPreview(v.month)};})();}
-  state():State { return {employees:this.employees(),periods:(this.db.prepare('SELECT * FROM periods ORDER BY month DESC').all() as any[]).map(r=>({id:r.id,month:r.month,status:r.status,createdAt:r.created_at,approvedAt:r.approved_at,policy:r.policy?parse(r.policy):null})),settings:this.settings(),audit:this.db.prepare('SELECT id,at,action,detail FROM audit ORDER BY id DESC LIMIT 100').all() as any[],dataPath:path.dirname(this.filename)}; }
+  state():State { return {employeeOptions:this.employeeOptions(),employees:this.employees(),periods:(this.db.prepare('SELECT * FROM periods ORDER BY month DESC').all() as any[]).map(r=>({id:r.id,month:r.month,status:r.status,createdAt:r.created_at,approvedAt:r.approved_at,policy:r.policy?parse(r.policy):null})),settings:this.settings(),audit:this.db.prepare('SELECT id,at,action,detail FROM audit ORDER BY id DESC LIMIT 100').all() as any[],dataPath:path.dirname(this.filename)}; }
   createPeriod(value:unknown) {
     const month=z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/,'اختر شهرًا صحيحًا').parse(value);
     return this.db.transaction(()=>{

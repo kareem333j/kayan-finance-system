@@ -1,4 +1,4 @@
-import ExcelJS from 'exceljs';
+  import ExcelJS from 'exceljs';
 import type { Period, ExportOptions, Entry, Settings, RegisterColumn, MonthlyReportColumn, MonthlyReportSection } from '../shared/types';
 import { labels, earningKeys, deductionKeys, money, type AmountKey } from '../domain/payroll';
 import { dailyLabels, type DailyKind } from '../shared/types';
@@ -24,7 +24,7 @@ export function selectedEntries(p: Period, opts: ExportOptions): Entry[] {
   return rows;
 }
 
-const DEFAULT_REPORT_SECTIONS: MonthlyReportSection[] = ['overview','quality','centers','payment','components','daily','employees'];
+const DEFAULT_REPORT_SECTIONS: MonthlyReportSection[] = ['overview','quality','centers','centers_gross','centers_deductions','payment','components','earnings_detail','earnings_by_center','daily','employees'];
 const DEFAULT_REPORT_COLUMNS: MonthlyReportColumn[] = ['code','name','employerCompany','job','department','costCenter','paymentMethod','basic','gross','deductions','net','checked','paid'];
 const REPORT_COLUMN_LABELS: Record<MonthlyReportColumn,string> = {
   code:'الكود', name:'اسم الموظف', employerCompany:'الشركة', job:'الوظيفة', department:'الإدارة',
@@ -34,11 +34,58 @@ const REPORT_COLUMN_LABELS: Record<MonthlyReportColumn,string> = {
 
 function monthlyReportData(p:Period, rows:Entry[]) {
   const sum=(key:'gross'|'deductions'|'net')=>rows.reduce((total,e)=>total+(e.result?.[key]||0),0);
+  const sumBasic=rows.reduce((total,e)=>total+(e.result?.amounts.basic||0),0);
+  const sumEarningsExtra=rows.reduce((total,e)=>{
+    if(!e.result)return total;
+    // extra = gross - basic (all earnings except basic salary)
+    return total+(e.result.gross-(e.result.amounts.basic||0));
+  },0);
   const group=(key:'costCenter'|'paymentMethod'|'employerCompany')=>{
     const values=new Map<string,{name:string;count:number;gross:number;deductions:number;net:number}>();
     for(const e of rows){const name=String(e.snapshot[key]||'غير محدد');const item=values.get(name)||{name,count:0,gross:0,deductions:0,net:0};item.count++;item.gross+=e.result?.gross||0;item.deductions+=e.result?.deductions||0;item.net+=e.result?.net||0;values.set(name,item);}
     return [...values.values()].sort((a,b)=>b.net-a.net);
   };
+  // earnings breakdown: each earning key individually
+  const earningsBreakdown=earningKeys.map(key=>({
+    key,name:labels[key],
+    amount:rows.reduce((n,e)=>n+(e.result?.amounts[key]||0),0)
+  })).filter(x=>x.amount!==0||x.key==='basic');
+  // also add custom earning fields
+  const customEarnings=(p.policy?.formulas.customFields||[]).filter(f=>f.type==='earning').map(f=>({
+    key:f.id,name:f.name,
+    amount:rows.reduce((n,e)=>n+(e.result?.customAmounts?.[f.id]||0),0)
+  })).filter(x=>x.amount!==0);
+  const earningsBreakdownFull=[...earningsBreakdown,...customEarnings];
+
+  // earnings breakdown per cost center / site
+  const centerNames=Array.from(new Set(rows.map(e=>String(e.snapshot.costCenter||'غير محدد'))));
+  const centersEarnings=centerNames.map(name=>{
+    const siteRows=rows.filter(e=>String(e.snapshot.costCenter||'غير محدد')===name);
+    const siteGross=siteRows.reduce((sum,e)=>sum+(e.result?.gross||0),0);
+    const siteBasic=siteRows.reduce((sum,e)=>sum+(e.result?.amounts.basic||0),0);
+    const siteExtra=siteGross-siteBasic;
+    const breakdown=[
+      ...earningKeys.filter(k=>k!=='basic').map(key=>({
+        key,
+        name:labels[key],
+        amount:siteRows.reduce((n,e)=>n+(e.result?.amounts[key]||0),0)
+      })),
+      ...(p.policy?.formulas.customFields||[]).filter(f=>f.type==='earning').map(f=>({
+        key:f.id,
+        name:f.name,
+        amount:siteRows.reduce((n,e)=>n+(e.result?.customAmounts?.[f.id]||0),0)
+      }))
+    ].filter(x=>x.amount!==0);
+    return {
+      name,
+      count:siteRows.length,
+      gross:siteGross,
+      sumBasic:siteBasic,
+      sumEarningsExtra:siteExtra,
+      breakdown
+    };
+  }).sort((a,b)=>b.gross-a.gross);
+
   const components=[
     ...earningKeys.map(key=>({key,name:labels[key],type:'استحقاق',amount:rows.reduce((n,e)=>n+(e.result?.amounts[key]||0),0)})),
     ...deductionKeys.map(key=>({key,name:labels[key],type:'استقطاع',amount:rows.reduce((n,e)=>n+(e.result?.amounts[key]||0),0)})),
@@ -47,7 +94,7 @@ function monthlyReportData(p:Period, rows:Entry[]) {
   const daily=(Object.keys(dailyLabels) as DailyKind[]).map(key=>({key,name:dailyLabels[key],quantity:rows.reduce((n,e)=>n+Number(e.daily?.[key]||0),0)})).filter(item=>item.quantity!==0);
   const gross=sum('gross'), deductions=sum('deductions'), net=sum('net');
   return {
-    gross,deductions,net,
+    gross,deductions,net,sumBasic,sumEarningsExtra,earningsBreakdownFull,centersEarnings,
     averages:{net:rows.length?Math.round(net/rows.length):0},
     counts:{employees:rows.length,reviewed:rows.filter(e=>e.checked&&!e.error&&!!e.result&&e.result.net>=0).length,pending:rows.filter(e=>!e.checked||!!e.error||!e.result||(e.result?.net||0)<0).length,incomplete:rows.filter(e=>!!e.error||!e.result).length,paid:rows.filter(e=>e.paid).length,unpaid:rows.filter(e=>!e.paid).length},
     centers:group('costCenter'), payment:group('paymentMethod'), companies:group('employerCompany'), components, daily
@@ -151,6 +198,16 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
         <small>جنيه مصري · الرواتب والبدلات</small>
       </div>
       <div class="kpi">
+        <div class="kpi-top"><span>إجمالي الرواتب الأساسية</span><span class="kpi-dot navy"></span></div>
+        <strong class="kpi-val basic-val">${money(data.sumBasic)}</strong>
+        <small>جنيه مصري · مجموع الأجر الأساسي</small>
+      </div>
+      <div class="kpi">
+        <div class="kpi-top"><span>إجمالي الإضافات والبدلات</span><span class="kpi-dot teal"></span></div>
+        <strong class="kpi-val extra-val">${money(data.sumEarningsExtra)}</strong>
+        <small>جنيه مصري · مكافآت وبدلات وتكليفات</small>
+      </div>
+      <div class="kpi">
         <div class="kpi-top"><span>إجمالي الاستقطاعات</span><span class="kpi-dot slate"></span></div>
         <strong class="kpi-val">${money(data.deductions)}</strong>
         <small>جنيه مصري · الخصومات والسلف</small>
@@ -177,6 +234,7 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
       </div>
     </div>
   `):'';
+
 
   const quality=selected.has('quality')?section('المراجعة والصرف',`
     <div class="quality-grid">
@@ -223,8 +281,10 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
     </div>
   `):'';
 
-  const centers=selected.has('centers')?section('التوزيع حسب مركز التكلفة',`
-    ${chart('centers','صافي المستحق حسب مركز التكلفة',data.centers.slice(0,12).map(x=>({name:x.name,value:x.net,label:money(x.net)})))}
+  const hasCenters=selected.has('centers'), hasCentersGross=selected.has('centers_gross'), hasCentersDeductions=selected.has('centers_deductions');
+  const centersContent=(hasCenters||hasCentersGross||hasCentersDeductions)?section('التوزيع حسب مركز التكلفة',`
+    ${hasCenters?`${chart('centers','صافي المستحق حسب مركز التكلفة',data.centers.slice(0,12).map(x=>({name:x.name,value:x.net,label:money(x.net)})))}
+    <h3 class="subsection-title">▪ توزيع الصافي حسب مركز التكلفة</h3>
     <table class="report-table">
       <thead>
         <tr>
@@ -259,7 +319,69 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
           <td class="num"><strong>100%</strong></td>
         </tr>
       </tfoot>
-    </table>
+    </table>`:''}
+    ${hasCentersGross?`${chart('centers_gross','إجمالي الاستحقاقات حسب مركز التكلفة',data.centers.slice(0,12).map(x=>({name:x.name,value:x.gross,label:money(x.gross)})))}
+    <h3 class="subsection-title">▪ توزيع إجمالي الاستحقاقات حسب مركز التكلفة</h3>
+    <table class="report-table">
+      <thead>
+        <tr>
+          <th style="width:35%">مركز التكلفة</th>
+          <th style="width:12%">عدد الموظفين</th>
+          <th style="width:35%">إجمالي الاستحقاقات</th>
+          <th style="width:18%">النسبة من الإجمالي</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.centers.map(x=>{
+          const pct=data.gross>0?((x.gross/data.gross)*100).toFixed(1):'0';
+          return `<tr>
+            <td><strong>${esc(x.name)}</strong></td>
+            <td class="num">${x.count}</td>
+            <td class="num num-earn">${money(x.gross)}</td>
+            <td class="num muted">${pct}%</td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+      <tfoot>
+        <tr class="table-total-row">
+          <td><strong>الإجمالي (${data.centers.length} مركز)</strong></td>
+          <td class="num"><strong>${data.counts.employees}</strong></td>
+          <td class="num highlight-net"><strong>${money(data.gross)}</strong></td>
+          <td class="num"><strong>100%</strong></td>
+        </tr>
+      </tfoot>
+    </table>`:''}
+    ${hasCentersDeductions?`${chart('centers_deductions','إجمالي الاستقطاعات حسب مركز التكلفة',data.centers.slice(0,12).map(x=>({name:x.name,value:x.deductions,label:money(x.deductions)})))}
+    <h3 class="subsection-title">▪ توزيع إجمالي الاستقطاعات حسب مركز التكلفة</h3>
+    <table class="report-table">
+      <thead>
+        <tr>
+          <th style="width:35%">مركز التكلفة</th>
+          <th style="width:12%">عدد الموظفين</th>
+          <th style="width:35%">إجمالي الاستقطاعات</th>
+          <th style="width:18%">النسبة من الإجمالي</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.centers.map(x=>{
+          const pct=data.deductions>0?((x.deductions/data.deductions)*100).toFixed(1):'0';
+          return `<tr>
+            <td><strong>${esc(x.name)}</strong></td>
+            <td class="num">${x.count}</td>
+            <td class="num num-ded">${money(x.deductions)}</td>
+            <td class="num muted">${pct}%</td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+      <tfoot>
+        <tr class="table-total-row">
+          <td><strong>الإجمالي (${data.centers.length} مركز)</strong></td>
+          <td class="num"><strong>${data.counts.employees}</strong></td>
+          <td class="num highlight-net"><strong>${money(data.deductions)}</strong></td>
+          <td class="num"><strong>100%</strong></td>
+        </tr>
+      </tfoot>
+    </table>`:''}
     <h3 class="subsection-title">التوزيع حسب الشركة التابعة</h3>
     <table class="report-table">
       <thead>
@@ -291,6 +413,7 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
       </tfoot>
     </table>
   `):'';
+  const centers=centersContent;
 
   const payment=selected.has('payment')?section('التوزيع حسب طريقة الدفع',`
     ${chart('payment','عدد الموظفين حسب طريقة الدفع',data.payment.map(x=>({name:x.name,value:x.count,label:`${x.count} موظف`})))}
@@ -350,6 +473,74 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
       </tfoot>
     </table>
   `):'';
+
+  const earningsDetail=selected.has('earnings_detail')?section('تفصيل إجماليات الإضافات والمكافآت',`
+    <table class="report-table">
+      <thead>
+        <tr>
+          <th style="width:55%">بند الإضافة / المكافأة</th>
+          <th style="width:45%">إجمالي المبلغ</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.earningsBreakdownFull.filter(x=>x.key!=='basic').map(x=>`<tr>
+          <td><strong>${esc(x.name)}</strong></td>
+          <td class="num num-earn">${money(x.amount)}</td>
+        </tr>`).join('')}
+      </tbody>
+      <tfoot>
+        <tr class="table-total-row">
+          <td><strong>إجمالي الإضافات والمكافآت</strong></td>
+          <td class="num highlight-net"><strong>${money(data.sumEarningsExtra)}</strong></td>
+        </tr>
+        <tr class="table-total-row" style="border-top:1px dashed #94A3B8">
+          <td><strong>الرواتب الأساسية</strong></td>
+          <td class="num"><strong>${money(data.sumBasic)}</strong></td>
+        </tr>
+        <tr class="table-total-row" style="border-top:2px solid #1C2A38">
+          <td><strong>إجمالي الاستحقاقات الكلي</strong></td>
+          <td class="num highlight-net"><strong>${money(data.gross)}</strong></td>
+        </tr>
+      </tfoot>
+    </table>
+  `):'';
+
+  const earningsByCenter=selected.has('earnings_by_center')?section('تفصيل إجماليات الإضافات لكل موقع',data.centersEarnings.length?data.centersEarnings.map(site=>`
+    <div class="site-earnings-block" style="margin-bottom:20px;break-inside:avoid">
+      <h3 class="subsection-title" style="display:flex;justify-content:space-between;align-items:center;background:#F8FAFC;padding:7px 12px;border:1px solid #E2E8F0;border-radius:6px;margin:12px 0 8px">
+        <span>📍 موقع / مركز التكلفة: <strong>${esc(site.name)}</strong></span>
+        <span style="font-size:10px;color:#64748B;font-weight:normal">عدد الموظفين: <b>${site.count}</b> موظف</span>
+      </h3>
+      <table class="report-table">
+        <thead>
+          <tr>
+            <th style="width:55%">بند الإضافة / المكافأة</th>
+            <th style="width:45%">إجمالي المبلغ</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${site.breakdown.length?site.breakdown.map(x=>`<tr>
+            <td><strong>${esc(x.name)}</strong></td>
+            <td class="num num-earn">${money(x.amount)}</td>
+          </tr>`).join(''):`<tr><td colspan="2" style="text-align:center;color:#94A3B8;padding:10px">لا توجد إضافات مسجلة لهذا الموقع</td></tr>`}
+        </tbody>
+        <tfoot>
+          <tr class="table-total-row">
+            <td><strong>إجمالي الإضافات والمكافآت</strong></td>
+            <td class="num highlight-net"><strong>${money(site.sumEarningsExtra)}</strong></td>
+          </tr>
+          <tr class="table-total-row" style="border-top:1px dashed #94A3B8">
+            <td><strong>الرواتب الأساسية</strong></td>
+            <td class="num"><strong>${money(site.sumBasic)}</strong></td>
+          </tr>
+          <tr class="table-total-row" style="border-top:2px solid #1C2A38">
+            <td><strong>إجمالي الاستحقاقات الكلي للموقع</strong></td>
+            <td class="num highlight-net"><strong>${money(site.gross)}</strong></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  `).join(''):'<p class="muted-box">لا توجد مواقع مسجلة في هذا المسير.</p>'):'';
 
   const daily=selected.has('daily')?section('ملخص الحركات اليومية',data.daily.length?`
     <table class="report-table">
@@ -429,7 +620,7 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
   .subsection-title{font-size:12.5px;font-weight:700;color:${navy};margin:16px 0 8px}
 
   /* ── KPIs ── */
-  .kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
   .kpi{border:1px solid ${border};border-radius:10px;padding:12px 14px;background:#FAFBFC;display:flex;flex-direction:column;gap:4px;box-shadow:0 1px 2px rgba(0,0,0,0.02)}
   .kpi.highlight{background:#FFF9F5;border:1.5px solid #FDBA74;border-top:3.5px solid ${accent}}
   .kpi.approved-card{border-top:3px solid #059669}
@@ -438,8 +629,12 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
   .kpi-dot{width:6px;height:6px;border-radius:50%}
   .kpi-dot.orange{background:${accent}}
   .kpi-dot.slate{background:#64748B}
+  .kpi-dot.navy{background:#1C2A38}
+  .kpi-dot.teal{background:#0D9488}
   .kpi-badge{font-size:9px;background:#FFEDD5;color:#C2410C;padding:2px 8px;border-radius:10px;font-weight:700}
   .kpi-val{font-size:19px;font-weight:800;color:${navy};direction:ltr;text-align:right;font-variant-numeric:tabular-nums;margin:2px 0}
+  .kpi-val.basic-val{color:#1C2A38}
+  .kpi-val.extra-val{color:#0D9488}
   .kpi-val.net{color:#C2410C;font-size:21px}
   .kpi-val.count{font-size:22px}
   .kpi-val.status{font-size:15px;direction:rtl}
@@ -498,7 +693,7 @@ function monthlyReportHtml(p:Period,opts:ExportOptions,logo:string,font:string,r
   /* ── Footer ── */
   .report-footer{border-top:1.5px solid #E2E8F0;padding-top:10px;margin-top:20px;color:#94A3B8;font-size:9px;display:flex;justify-content:space-between;align-items:center;break-inside:avoid}
   .report-footer code{font-family:Consolas,monospace;background:#F1F5F9;padding:1px 4px;border-radius:3px}
-  </style></head><body>${header}${overview}${quality}${centers}${payment}${components}${daily}${employees}<footer class="report-footer"><span>نظام كيان المالي · كود التقرير <code>${esc(p.id)}</code> · شهر ${esc(p.month)}${p.approvedAt?` · اعتماد رسمي ${esc(p.approvedAt.slice(0,10))}`:''}</span><span>إصدار رسمي معتمد · تاريخ الطباعة ${new Date().toLocaleDateString('ar-EG')}</span></footer></body></html>`;
+  </style></head><body>${header}${overview}${quality}${centers}${earningsDetail}${earningsByCenter}${payment}${components}${daily}${employees}<footer class="report-footer"><span>نظام كيان المالي · كود التقرير <code>${esc(p.id)}</code> · شهر ${esc(p.month)}${p.approvedAt?` · اعتماد رسمي ${esc(p.approvedAt.slice(0,10))}`:''}</span><span>إصدار رسمي معتمد · تاريخ الطباعة ${new Date().toLocaleDateString('ar-EG')}</span></footer></body></html>`;
 }
 
 // ─── Professional HTML export ────────────────────────────────────────────────
@@ -831,17 +1026,64 @@ async function monthlyReportExcelBuffer(p:Period,opts:ExportOptions,logoPng?:Buf
   for(const [row,color,size] of [[1,navyArgb,18],[2,secondaryArgb,10]] as const){summary.getRow(row).height=row===1?38:25;summary.getRow(row).eachCell(c=>{c.font={name:'Arial',size,bold:row===1,color:{argb:'FFFFFFFF'}};c.fill={type:'pattern',pattern:'solid',fgColor:{argb:color}};c.alignment={vertical:'middle',horizontal:'right'};});}
   if(logoPng){const id=book.addImage({buffer:logoPng as any,extension:'png'});summary.addImage(id,{tl:{col:6.6,row:0.15},ext:{width:110,height:52}});}
   if(sections.has('overview')){
-    const cards=[['إجمالي الاستحقاقات',data.gross],['إجمالي الاستقطاعات',data.deductions],['صافي المستحق',data.net],['متوسط الصافي',data.averages.net],['الموظفون',data.counts.employees],['حالة الكشف',p.status==='approved'?'معتمد':'مسودة']];
-    cards.forEach(([label,value],i)=>{const start=1+(i%3)*2,row=4+Math.floor(i/3)*2;summary.mergeCells(row,start,row,start+1);summary.mergeCells(row+1,start,row+1,start+1);const labelCell=summary.getCell(row,start),valueCell=summary.getCell(row+1,start);labelCell.value=label;valueCell.value=typeof value==='number'&&i<4?value/100:value;labelCell.font={name:'Arial',size:10,bold:true,color:{argb:'FF475569'}};valueCell.font={name:'Arial',size:14,bold:true,color:{argb:i===2?accentArgb:navyArgb}};labelCell.alignment=valueCell.alignment={horizontal:'center',vertical:'middle'};valueCell.fill={type:'pattern',pattern:'solid',fgColor:{argb:opts.monochrome?'FFF1F5F9':'FFFFF5EB'}};valueCell.numFmt=typeof value==='number'&&i<4?'#,##0.00':'General';});
-    summary.getRow(4).height=22;summary.getRow(5).height=30;summary.getRow(6).height=22;summary.getRow(7).height=30;
+    const cards=[
+      ['إجمالي الاستحقاقات',data.gross,true],
+      ['إجمالي الاستقطاعات',data.deductions,true],
+      ['صافي المستحق',data.net,true],
+      ['متوسط الصافي',data.averages.net,true],
+      ['الموظفون',data.counts.employees,false],
+      ['حالة الكشف',p.status==='approved'?'معتمد':'مسودة',false],
+      ['إجمالي الرواتب الأساسية',data.sumBasic,true],
+      ['إجمالي الإضافات والبدلات',data.sumEarningsExtra,true]
+    ] as const;
+    cards.forEach(([label,value,isMoney],i)=>{
+      const start=1+(i%3)*2,row=4+Math.floor(i/3)*2;
+      summary.mergeCells(row,start,row,start+1);
+      summary.mergeCells(row+1,start,row+1,start+1);
+      const labelCell=summary.getCell(row,start),valueCell=summary.getCell(row+1,start);
+      labelCell.value=label;
+      valueCell.value=isMoney?(value as number)/100:value;
+      labelCell.font={name:'Arial',size:10,bold:true,color:{argb:'FF475569'}};
+      valueCell.font={name:'Arial',size:14,bold:true,color:{argb:i===2?accentArgb:navyArgb}};
+      labelCell.alignment=valueCell.alignment={horizontal:'center',vertical:'middle'};
+      valueCell.fill={type:'pattern',pattern:'solid',fgColor:{argb:opts.monochrome?'FFF1F5F9':'FFFFF5EB'}};
+      valueCell.numFmt=isMoney?'#,##0.00':typeof value==='number'?'#,##0':'General';
+    });
+    summary.getRow(4).height=22;summary.getRow(5).height=30;
+    summary.getRow(6).height=22;summary.getRow(7).height=30;
+    summary.getRow(8).height=22;summary.getRow(9).height=30;
   }
-  let row=sections.has('overview')?9:4;
+  let row=sections.has('overview')?11:4;
   const title=(text:string)=>{summary.mergeCells(row,1,row,5);const c=summary.getCell(row,1);c.value=text;c.font={name:'Arial',size:12,bold:true,color:{argb:'FFFFFFFF'}};c.fill={type:'pattern',pattern:'solid',fgColor:{argb:navyArgb}};c.alignment={vertical:'middle',horizontal:'right'};summary.getRow(row).height=25;row++;};
   const table=(headers:string[],values:(string|number)[][])=>{summary.addRow(headers);summary.getRow(row).height=24;summary.getRow(row).eachCell(c=>{c.font={name:'Arial',size:9,bold:true,color:{argb:'FFFFFFFF'}};c.fill={type:'pattern',pattern:'solid',fgColor:{argb:accentArgb}};c.alignment={horizontal:'right',vertical:'middle'};});row++;for(const valuesRow of values){const r=summary.addRow(valuesRow);r.eachCell(c=>{c.font={name:'Arial',size:9,color:{argb:navyArgb}};c.alignment={horizontal:'right',vertical:'middle'};if(typeof c.value==='number')c.numFmt='#,##0.00';});row++;}};
   if(sections.has('quality')){title('حالة المراجعة والصرف');table(['تمت المراجعة','بانتظار المراجعة','بيانات ناقصة','تم الصرف','لم يُصرف'],[[data.counts.reviewed,data.counts.pending,data.counts.incomplete,data.counts.paid,data.counts.unpaid]]);row++;}
-  if(sections.has('centers')){title('ملخص مراكز التكلفة');table(['مركز التكلفة','عدد الموظفين','الاستحقاقات','الاستقطاعات','صافي المستحق'],data.centers.map(x=>[x.name,x.count,x.gross/100,x.deductions/100,x.net/100]));row++;title('ملخص الشركات');table(['الشركة','عدد الموظفين','الاستحقاقات','الاستقطاعات','صافي المستحق'],data.companies.map(x=>[x.name,x.count,x.gross/100,x.deductions/100,x.net/100]));row++;}
+  if(sections.has('centers')){title('ملخص مراكز التكلفة (صافي المستحق)');table(['مركز التكلفة','عدد الموظفين','الاستحقاقات','الاستقطاعات','صافي المستحق'],data.centers.map(x=>[x.name,x.count,x.gross/100,x.deductions/100,x.net/100]));row++;title('ملخص الشركات');table(['الشركة','عدد الموظفين','الاستحقاقات','الاستقطاعات','صافي المستحق'],data.companies.map(x=>[x.name,x.count,x.gross/100,x.deductions/100,x.net/100]));row++;}
+  if(sections.has('centers_gross')){title('توزيع مراكز التكلفة (إجمالي الاستحقاقات)');table(['مركز التكلفة','عدد الموظفين','إجمالي الاستحقاقات','النسبة'],data.centers.map(x=>[x.name,x.count,x.gross/100,data.gross>0?`${((x.gross/data.gross)*100).toFixed(1)}%`:'0%']));row++;}
+  if(sections.has('centers_deductions')){title('توزيع مراكز التكلفة (إجمالي الاستقطاعات)');table(['مركز التكلفة','عدد الموظفين','إجمالي الاستقطاعات','النسبة'],data.centers.map(x=>[x.name,x.count,x.deductions/100,data.deductions>0?`${((x.deductions/data.deductions)*100).toFixed(1)}%`:'0%']));row++;}
   if(sections.has('payment')){title('ملخص طرق الدفع');table(['طريقة الدفع','عدد الموظفين','الاستحقاقات','الاستقطاعات','صافي المستحق'],data.payment.map(x=>[x.name,x.count,x.gross/100,x.deductions/100,x.net/100]));row++;}
   if(sections.has('components')){title('ملخص بنود الرواتب');table(['البند','النوع','الإجمالي'],data.components.map(x=>[x.name,x.type,x.amount/100]));row++;}
+  if(sections.has('earnings_detail')){
+    title('تفصيل إجماليات الإضافات والمكافآت');
+    const earnRows:(string|number)[][] = data.earningsBreakdownFull.filter(x=>x.key!=='basic').map(x=>[x.name, x.amount/100]);
+    earnRows.push(['إجمالي الإضافات والمكافآت', data.sumEarningsExtra/100]);
+    earnRows.push(['الرواتب الأساسية', data.sumBasic/100]);
+    earnRows.push(['إجمالي الاستحقاقات الكلي', data.gross/100]);
+    table(['بند الإضافة / المكافأة','إجمالي المبلغ'], earnRows);
+    row++;
+  }
+  if(sections.has('earnings_by_center')){
+    title('تفصيل إجماليات الإضافات لكل موقع (حسب الموقع)');
+    for(const site of data.centersEarnings){
+      title(`موقع / مركز: ${site.name} (${site.count} موظف)`);
+      const siteRows:(string|number)[][] = site.breakdown.map(x=>[x.name, x.amount/100]);
+      if(!siteRows.length) siteRows.push(['لا توجد إضافات مسجلة لهذا الموقع', 0]);
+      siteRows.push(['إجمالي الإضافات والمكافآت', site.sumEarningsExtra/100]);
+      siteRows.push(['الرواتب الأساسية', site.sumBasic/100]);
+      siteRows.push(['إجمالي الاستحقاقات الكلي للموقع', site.gross/100]);
+      table(['بند الإضافة / المكافأة','إجمالي المبلغ'], siteRows);
+      row++;
+    }
+  }
   if(sections.has('daily')){title('ملخص الحركات اليومية');table(['نوع الحركة','الكمية المسجلة'],data.daily.map(x=>[x.name,x.quantity]));row++;}
   const chartList=[['centers',chartPngs.centers],['payment',chartPngs.payment],['components',chartPngs.components]].filter((x):x is [string,Buffer]=>!!x[1]);
   if(chartList.length){title('الرسوم البيانية');for(const [name,buffer] of chartList){const imageId=book.addImage({buffer:buffer as any,extension:'png'});summary.addImage(imageId,{tl:{col:0.2,row:row-0.35},ext:{width:640,height:Math.min(300,Math.max(150,rows.length*18))}});row+=Math.ceil(Math.min(300,Math.max(150,rows.length*18))/18)+2;} }

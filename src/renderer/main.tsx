@@ -1,3 +1,5 @@
+import {EmployeeOptionSelect,EmployeeOptionsManager} from './EmployeeOptions';
+import type {EmployeeOptions} from '../shared/employee-options';
 import {employeeCompanies,dailyLabels} from '../shared/types';
 
 import type {CloudStatus} from '../shared/cloud';
@@ -13,6 +15,7 @@ import {EmployeeExtraFields,EmployeeHistory} from './EmployeeDetails';
 import {todayLocal,defaultCutoff,accrualDays,monthEnd} from '../domain/dates';
 import AdminPanel,{PasswordPanel} from './AdminPanel';
 import BulkEditor from './BulkEditor';
+import PayrollTransfer from './PayrollTransfer';
 import logo from '../../assets/brand/logo.svg';
 import icon from '../../assets/brand/icon.png';
 import pkg from '../../package.json';
@@ -185,8 +188,8 @@ function EmployeeExportModal({ employees, onClose, onExport, busy }: { employees
 
 // ── Formula Settings Screen ────────────────────────────────────────────────────
 // ── Employee Form ──────────────────────────────────────────────────────────────
-function EmployeeForm({ employee, busy, onClose, save, remove, onExport }: {
-  employee: Partial<Employee>; busy: boolean;
+function EmployeeForm({ employee, options, busy, onClose, save, remove, onExport }: {
+  employee: Partial<Employee>; options?:EmployeeOptions; busy: boolean;
   onClose: () => void; save: (v: any) => void; remove: () => void;
   onExport: (employee: Partial<Employee>) => void;
 }) {
@@ -209,8 +212,8 @@ function EmployeeForm({ employee, busy, onClose, save, remove, onExport }: {
                 {employeeCompanies.map(company=><option key={company} value={company}>{company}</option>)}
               </select>
             </Field>
-            {field('job', 'الوظيفة')}
-            {field('costCenter', 'مركز التكلفة / المشروع')}
+            <EmployeeOptionSelect field="job" value={v.job||''} options={options} onChange={job=>setV({...v,job})}/>
+            <EmployeeOptionSelect field="costCenter" value={v.costCenter||''} options={options} onChange={costCenter=>setV({...v,costCenter})}/>
             {field('basic', 'الراتب الأساسي — جنيه')}
             {field('startDate', 'تاريخ بداية العمل', 'date')}
             {field('endDate', 'تاريخ انتهاء العمل', 'date')}
@@ -230,7 +233,7 @@ function EmployeeForm({ employee, busy, onClose, save, remove, onExport }: {
             {field('nationalId', 'الرقم القومي')}
             {field('address', 'العنوان')}
           </div>
-          <EmployeeExtraFields value={v} onChange={setV}/>{v.id&&<EmployeeHistory id={v.id}/>}
+          <EmployeeExtraFields options={options} value={v} onChange={setV}/>{v.id&&<EmployeeHistory id={v.id}/>}
           <Field label="ملاحظات">
             <textarea value={v.notes || ''} onChange={e => setV({ ...v, notes: e.target.value })}/>
           </Field>
@@ -452,8 +455,14 @@ const ALL_SLIP_FIELDS: { key: string; label: string }[] = [
 
 const MONTHLY_REPORT_SECTIONS: {key:MonthlyReportSection;label:string}[]=[
   {key:'overview',label:'الملخص والمؤشرات المالية'},{key:'quality',label:'حالة المراجعة والصرف'},
-  {key:'centers',label:'توزيع مراكز التكلفة'},{key:'payment',label:'طرق الدفع'},
-  {key:'components',label:'تفصيل بنود الرواتب'},{key:'daily',label:'الحركات اليومية'},
+  {key:'centers',label:'توزيع مراكز التكلفة (صافي المستحق)'},
+  {key:'centers_gross',label:'توزيع مراكز التكلفة (إجمالي الاستحقاقات)'},
+  {key:'centers_deductions',label:'توزيع مراكز التكلفة (إجمالي الاستقطاعات)'},
+  {key:'payment',label:'طرق الدفع'},
+  {key:'components',label:'تفصيل بنود الرواتب'},
+  {key:'earnings_detail',label:'تفصيل إجماليات الإضافات والمكافآت'},
+  {key:'earnings_by_center',label:'تفصيل الإضافات لكل موقع (حسب الموقع)'},
+  {key:'daily',label:'الحركات اليومية'},
   {key:'employees',label:'تفاصيل الموظفين'}
 ];
 const MONTHLY_REPORT_COLUMNS:{key:MonthlyReportColumn;label:string}[]=[
@@ -482,11 +491,36 @@ function ExportModal({ period, ids, busy, close, perform, defaultTemplate }: {
   const e = period.entries.find(en => ids.includes(en.id));
   const reportRows=period.entries.filter(entry=>ids.includes(entry.id));
   const reportGross=reportRows.reduce((sum,entry)=>sum+(entry.result?.gross||0),0);
+  const reportBasic=reportRows.reduce((sum,entry)=>sum+(entry.result?.amounts.basic||0),0);
+  const reportEarningsExtra=reportGross-reportBasic;
   const reportDeductions=reportRows.reduce((sum,entry)=>sum+(entry.result?.deductions||0),0);
   const reportNet=reportRows.reduce((sum,entry)=>sum+(entry.result?.net||0),0);
   const reportCenters=Array.from(new Set(reportRows.map(entry=>entry.snapshot.costCenter||'غير محدد'))).map(name=>({name,value:reportRows.filter(entry=>(entry.snapshot.costCenter||'غير محدد')===name).reduce((sum,entry)=>sum+(entry.result?.net||0),0)})).sort((a,b)=>b.value-a.value).slice(0,5);
+  const reportCentersGross=Array.from(new Set(reportRows.map(entry=>entry.snapshot.costCenter||'غير محدد'))).map(name=>({name,value:reportRows.filter(entry=>(entry.snapshot.costCenter||'غير محدد')===name).reduce((sum,entry)=>sum+(entry.result?.gross||0),0)})).sort((a,b)=>b.value-a.value).slice(0,5);
+  const reportCentersDeductions=Array.from(new Set(reportRows.map(entry=>entry.snapshot.costCenter||'غير محدد'))).map(name=>({name,value:reportRows.filter(entry=>(entry.snapshot.costCenter||'غير محدد')===name).reduce((sum,entry)=>sum+(entry.result?.deductions||0),0)})).sort((a,b)=>b.value-a.value).slice(0,5);
   const reportPayment=Array.from(new Set(reportRows.map(entry=>entry.snapshot.paymentMethod||'غير محدد'))).map(name=>({name,value:reportRows.filter(entry=>(entry.snapshot.paymentMethod||'غير محدد')===name).length})).sort((a,b)=>b.value-a.value);
   const reportComponents=[...earningKeys.map(key=>({name:labels[key],value:reportRows.reduce((sum,row)=>sum+(row.result?.amounts[key]||0),0)})),...deductionKeys.map(key=>({name:labels[key],value:reportRows.reduce((sum,row)=>sum+(row.result?.amounts[key]||0),0)})),...(period.policy?.formulas.customFields||[]).map(field=>({name:field.name,value:reportRows.reduce((sum,row)=>sum+(row.result?.customAmounts?.[field.id]||0),0)}))].filter(item=>item.value!==0).sort((a,b)=>b.value-a.value).slice(0,5);
+  const reportEarningsDetail=[
+    ...earningKeys.filter(k=>k!=='basic').map(key=>({name:labels[key],value:reportRows.reduce((sum,row)=>sum+(row.result?.amounts[key]||0),0)})),
+    ...(period.policy?.formulas.customFields||[]).filter(f=>f.type==='earning').map(field=>({name:field.name,value:reportRows.reduce((sum,row)=>sum+(row.result?.customAmounts?.[field.id]||0),0)}))
+  ].filter(item=>item.value!==0);
+  const reportCentersEarnings=Array.from(new Set(reportRows.map(entry=>entry.snapshot.costCenter||'غير محدد'))).map(name=>{
+    const siteRows=reportRows.filter(entry=>(entry.snapshot.costCenter||'غير محدد')===name);
+    const siteGross=siteRows.reduce((sum,entry)=>sum+(entry.result?.gross||0),0);
+    const siteBasic=siteRows.reduce((sum,entry)=>sum+(entry.result?.amounts.basic||0),0);
+    const siteExtra=siteGross-siteBasic;
+    const breakdown=[
+      ...earningKeys.filter(k=>k!=='basic').map(key=>({
+        name:labels[key],
+        value:siteRows.reduce((sum,row)=>sum+(row.result?.amounts[key]||0),0)
+      })),
+      ...(period.policy?.formulas.customFields||[]).filter(f=>f.type==='earning').map(field=>({
+        name:field.name,
+        value:siteRows.reduce((sum,row)=>sum+(row.result?.customAmounts?.[field.id]||0),0)
+      }))
+    ].filter(item=>item.value!==0);
+    return {name,count:siteRows.length,gross:siteGross,sumBasic:siteBasic,sumEarningsExtra:siteExtra,breakdown};
+  }).sort((a,b)=>b.gross-a.gross);
   const reportDaily=Object.entries(dailyLabels).map(([key,label])=>({name:label,value:reportRows.reduce((sum,row)=>sum+Number((row.daily as any)?.[key]||0),0)})).filter(item=>item.value!==0);
   const reportInvalid=opts.template==='monthly'&&(!(opts.reportSections||[]).length||((opts.reportSections||[]).includes('employees')&&!(opts.reportColumns||[]).length));
 
@@ -617,6 +651,8 @@ function ExportModal({ period, ids, busy, close, perform, defaultTemplate }: {
               {(opts.reportSections||[]).includes('overview') && (
                 <div className="monthly-preview-kpis">
                   <div><small>إجمالي الاستحقاقات</small><b>{money(reportGross)}</b></div>
+                  <div><small>إجمالي الأساسي</small><b>{money(reportBasic)}</b></div>
+                  <div><small>إجمالي الإضافات</small><b>{money(reportEarningsExtra)}</b></div>
                   <div><small>إجمالي الاستقطاعات</small><b>{money(reportDeductions)}</b></div>
                   <div className="highlight"><small>صافي المستحق</small><b>{money(reportNet)}</b></div>
                   <div><small>متوسط الصافي</small><b>{money(reportRows.length ? Math.round(reportNet / reportRows.length) : 0)}</b></div>
@@ -637,7 +673,7 @@ function ExportModal({ period, ids, busy, close, perform, defaultTemplate }: {
 
               {(opts.reportSections||[]).includes('centers') && (
                 <div className="monthly-preview-chart">
-                  <b>صافي المستحق حسب مركز التكلفة</b>
+                  <b>توزيع مراكز التكلفة (صافي المستحق)</b>
                   {reportCenters.map((x, i) => {
                     const maxVal = Math.max(1, ...reportCenters.map(y => y.value));
                     const pct = reportNet > 0 ? Math.round((x.value / reportNet) * 100) : 0;
@@ -645,6 +681,42 @@ function ExportModal({ period, ids, busy, close, perform, defaultTemplate }: {
                       <div key={x.name} className="preview-chart-row">
                         <span title={x.name}>{x.name}</span>
                         <i><em style={{ width: `${Math.max(2, (x.value / maxVal) * 100)}%`, background: i === 0 ? '#EC671B' : i === 1 ? '#1C2A38' : '#0D9488' }}/></i>
+                        <small className="preview-pct">{pct}%</small>
+                        <small className="preview-val">{money(x.value)}</small>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(opts.reportSections||[]).includes('centers_gross') && (
+                <div className="monthly-preview-chart">
+                  <b>توزيع مراكز التكلفة (إجمالي الاستحقاقات)</b>
+                  {reportCentersGross.map((x, i) => {
+                    const maxVal = Math.max(1, ...reportCentersGross.map(y => y.value));
+                    const pct = reportGross > 0 ? Math.round((x.value / reportGross) * 100) : 0;
+                    return (
+                      <div key={x.name} className="preview-chart-row">
+                        <span title={x.name}>{x.name}</span>
+                        <i><em style={{ width: `${Math.max(2, (x.value / maxVal) * 100)}%`, background: '#0D9488' }}/></i>
+                        <small className="preview-pct">{pct}%</small>
+                        <small className="preview-val">{money(x.value)}</small>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(opts.reportSections||[]).includes('centers_deductions') && (
+                <div className="monthly-preview-chart">
+                  <b>توزيع مراكز التكلفة (إجمالي الاستقطاعات)</b>
+                  {reportCentersDeductions.map((x, i) => {
+                    const maxVal = Math.max(1, ...reportCentersDeductions.map(y => y.value));
+                    const pct = reportDeductions > 0 ? Math.round((x.value / reportDeductions) * 100) : 0;
+                    return (
+                      <div key={x.name} className="preview-chart-row">
+                        <span title={x.name}>{x.name}</span>
+                        <i><em style={{ width: `${Math.max(2, (x.value / maxVal) * 100)}%`, background: '#C05621' }}/></i>
                         <small className="preview-pct">{pct}%</small>
                         <small className="preview-val">{money(x.value)}</small>
                       </div>
@@ -684,6 +756,78 @@ function ExportModal({ period, ids, busy, close, perform, defaultTemplate }: {
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {(opts.reportSections||[]).includes('earnings_detail') && (
+                <div className="monthly-preview-table">
+                  <b>تفصيل إجماليات الإضافات والمكافآت</b>
+                  <table>
+                    <thead>
+                      <tr><th>بند الإضافة / المكافأة</th><th style={{textAlign:'left'}}>إجمالي المبلغ</th></tr>
+                    </thead>
+                    <tbody>
+                      {reportEarningsDetail.map(item => (
+                        <tr key={item.name}>
+                          <td>{item.name}</td>
+                          <td style={{textAlign:'left', direction:'ltr', color:'#065F46', fontWeight:600}}>{money(item.value)}</td>
+                        </tr>
+                      ))}
+                      <tr style={{borderTop:'2px solid #1C2A38', fontWeight:700}}>
+                        <td>إجمالي الإضافات</td>
+                        <td style={{textAlign:'left', direction:'ltr', color:'#C2410C'}}>{money(reportEarningsExtra)}</td>
+                      </tr>
+                      <tr>
+                        <td>الرواتب الأساسية</td>
+                        <td style={{textAlign:'left', direction:'ltr'}}>{money(reportBasic)}</td>
+                      </tr>
+                      <tr style={{borderTop:'1.5px solid #1C2A38', fontWeight:800}}>
+                        <td>إجمالي الاستحقاقات الكلي</td>
+                        <td style={{textAlign:'left', direction:'ltr', color:'#C2410C'}}>{money(reportGross)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {(opts.reportSections||[]).includes('earnings_by_center') && (
+                <div className="monthly-preview-table">
+                  <b>تفصيل إجماليات الإضافات لكل موقع (حسب الموقع)</b>
+                  {reportCentersEarnings.map(site => (
+                    <div key={site.name} style={{marginBottom:16, border:'1px solid #E2E8F0', borderRadius:6, overflow:'hidden'}}>
+                      <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', background:'#F8FAFC', padding:'7px 10px', borderBottom:'1px solid #E2E8F0', fontWeight:700, fontSize:10}}>
+                        <span>📍 موقع / مركز: <strong>{site.name}</strong></span>
+                        <small style={{color:'#64748B', fontWeight:400}}>{site.count} موظف</small>
+                      </div>
+                      <table style={{margin:0}}>
+                        <thead>
+                          <tr><th>بند الإضافة / المكافأة</th><th style={{textAlign:'left'}}>إجمالي المبلغ</th></tr>
+                        </thead>
+                        <tbody>
+                          {site.breakdown.length ? site.breakdown.map(item => (
+                            <tr key={item.name}>
+                              <td>{item.name}</td>
+                              <td style={{textAlign:'left', direction:'ltr', color:'#065F46', fontWeight:600}}>{money(item.value)}</td>
+                            </tr>
+                          )) : (
+                            <tr><td colSpan={2} style={{textAlign:'center', color:'#94A3B8', padding:8}}>لا توجد إضافات مسجلة لهذا الموقع</td></tr>
+                          )}
+                          <tr style={{borderTop:'2px solid #1C2A38', fontWeight:700}}>
+                            <td>إجمالي الإضافات والمكافآت</td>
+                            <td style={{textAlign:'left', direction:'ltr', color:'#C2410C'}}>{money(site.sumEarningsExtra)}</td>
+                          </tr>
+                          <tr>
+                            <td>الرواتب الأساسية</td>
+                            <td style={{textAlign:'left', direction:'ltr'}}>{money(site.sumBasic)}</td>
+                          </tr>
+                          <tr style={{borderTop:'1.5px solid #1C2A38', fontWeight:800}}>
+                            <td>إجمالي الاستحقاقات الكلي للموقع</td>
+                            <td style={{textAlign:'left', direction:'ltr', color:'#C2410C'}}>{money(site.gross)}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -877,6 +1021,7 @@ function App() {
   const [exportingEmployees, setExportingEmployees] = useState<Employee[] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [bulk, setBulk] = useState(false);
+  const [transfer, setTransfer] = useState<'salaries'|'month'|null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; bad: boolean } | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; body: string; action: () => Promise<void> } | null>(null);
@@ -1178,6 +1323,10 @@ function App() {
             </div>
           </div>
 
+          {page==='payroll'&&period&&<div className="quick-toolbar">
+            <button className="secondary" disabled={busy||!entries.length} onClick={()=>setTransfer('salaries')}>حفظ الرواتب في بيانات الموظفين</button>
+            <button className="secondary" disabled={busy||period.status!=='draft'||!entries.length||state.periods.length<2} onClick={()=>setTransfer('month')}>سحب بيانات من شهر آخر</button>
+          </div>}
           {/* ─────────── Dashboard ─────────── */}
           {page === 'dashboard' && <>
             <div className="hero">
@@ -1235,6 +1384,7 @@ function App() {
           {page === 'daily' && <DailyPanel state={state} onChanged={async()=>{await refresh();if(period)setPeriod(await api.call('period.get',{id:period.id,asOf:period.asOf}));}}/>}
           {page === 'employees' && (
             <div className="page-section">
+              {isAdmin&&<EmployeeOptionsManager options={state.employeeOptions} onChanged={async()=>{await refresh();setCenter('');setFilterJob('');setFilterDept('');if(period)await openPeriod(period.id);}}/>}
               <Toolbar search={search} setSearch={setSearch} center={center} setCenter={setCenter}
                 centers={state.employees.map(e => e.costCenter)} count={employees.length}
                 extraFilters={
@@ -1552,7 +1702,7 @@ function App() {
 
       {/* ── Modals ── */}
       {employee && (
-        <EmployeeForm employee={employee} busy={busy} onClose={() => setEmployee(null)}
+        <EmployeeForm options={state.employeeOptions} employee={employee} busy={busy} onClose={() => setEmployee(null)}
           save={v => run(async () => { await api.call('employee.save', v); setEmployee(null); await refresh(); if (period) { const p = await api.call('period.get', period.id); setPeriod(p); } notify('تم حفظ بيانات الموظف. الكشوف الموجودة تحتفظ بلقطتها التاريخية.'); })}
           remove={() => setConfirm({ title: 'حذف سجل الموظف', body: 'سيختفي الموظف من قوائم العمل والكشوف الجديدة. تبقى الرواتب والحركات السابقة محفوظة بأسمه ولا تُحذف. الإيقاف متاح أيضًا من حالة الموظف إذا أردت إعادته للعمل لاحقًا.', action: async () => { await api.call('employee.delete', employee.id); setEmployee(null); await refresh();if(period)await openPeriod(period.id); notify('حُذف الموظف من قوائم العمل وحُفظ تاريخه'); } })}
           onExport={v => { setExportingEmployees([v as Employee]); }}
@@ -1689,6 +1839,7 @@ function App() {
           </div>
         </Modal>
       )}
+      {transfer&&period&&<PayrollTransfer mode={transfer} period={period} state={state} ids={selected.length?selected:entries.map(e=>e.id)} close={()=>setTransfer(null)} done={async count=>{setTransfer(null);await refresh();notify(`تم تحديث ${count} موظف بنجاح`);}}/>}
       {bulk && period && (
         <BulkEditor period={period} ids={selected.length ? selected : entries.map(e => e.id)}
           busy={busy} close={() => setBulk(false)}

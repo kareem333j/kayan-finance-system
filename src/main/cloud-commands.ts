@@ -13,7 +13,8 @@ export function applyCloudCommand(store:Store,operation:CloudOperation,user:Clou
  try{return store.db.transaction(()=>{
   const p=operation.payload;
   switch(operation.method){
-   case 'employee.save':return store.saveEmployee(p);
+   case 'admin.employeeOptions':return store.manageEmployeeOption(p);
+    case 'employee.save':return store.saveEmployee(p);
    case 'employee.delete':return store.removeEmployee(p);
    case 'period.create':return store.createPeriod(p);
    case 'period.sync':return store.syncPeriod(p);
